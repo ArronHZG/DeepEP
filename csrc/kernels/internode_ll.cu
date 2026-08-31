@@ -2,6 +2,7 @@
 #include "exception.cuh"
 #include "launch.cuh"
 #include "ibgda_device.cuh"
+#include <c10/util/Float8_e4m3fn.h>
 
 namespace deep_ep {
 
@@ -36,7 +37,20 @@ void clean_low_latency_buffer(int* clean_0, int num_clean_int_0,
                   clean_0, num_clean_int_0, clean_1, num_clean_int_1);
 }
 
-template <bool kUseFP8, bool kUseUE8M0, int kHidden>
+// These modes exist because SGLang changed its per-token-group FP8 kernel
+// between 0.5.15.post1 and 0.5.17. The formulas are mathematically
+// equivalent, but different divide/multiply and scalar/pairwise conversion
+// instructions produce different scale and FP8 bits at rounding boundaries.
+// Selecting a compile-time specialization here keeps low-latency dispatch
+// bitwise aligned with the training-side SGLang kernel without a device-side
+// branch in the hot loop.
+enum FP8QuantizationMode {
+    FP8_QUANTIZATION_MODE_LEGACY = 0,
+    FP8_QUANTIZATION_MODE_SCALAR_RN = 1,
+    FP8_QUANTIZATION_MODE_FAST_PAIRWISE = 2,
+};
+
+template <bool kUseFP8, bool kUseUE8M0, int kFP8QuantizationMode, int kHidden>
 __global__ __launch_bounds__(1024, 1) void
 dispatch(void* packed_recv_x, void* packed_recv_x_scales,
          int* packed_recv_src_info, int64_t* packed_recv_layout_range,
@@ -118,7 +132,13 @@ dispatch(void* packed_recv_x, void* packed_recv_x_scales,
                     // Calculate local amax
                     auto bf16_values = reinterpret_cast<nv_bfloat16*>(&int4_value);
                     float fp32_values[kNumElemsPerRead];
-                    float amax = kFP8Margin, scale, scale_inv;
+                    // The aligned modes use SGLang's 1e-10 amax floor. The
+                    // legacy mode preserves DeepEP's historical margin.
+                    float amax =
+                        kFP8QuantizationMode != FP8_QUANTIZATION_MODE_LEGACY and not round_scale
+                            ? 1e-10f
+                            : kFP8Margin;
+                    float scale, scale_inv;
                     #pragma unroll
                     for (int j = 0; j < kNumElemsPerRead; ++ j) {
                         fp32_values[j] = static_cast<float>(bf16_values[j]);
@@ -128,17 +148,56 @@ dispatch(void* packed_recv_x, void* packed_recv_x_scales,
                     // Reduce amax and scale
                     EP_STATIC_ASSERT(kNumElemsPerRead * 32 / kNumPerChannels == 2, "Invalid vectorization");
                     amax = warp_reduce_max<16>(amax);
-                    calculate_fp8_scales(amax, scale, scale_inv, round_scale);
+                    if (round_scale or kFP8QuantizationMode == FP8_QUANTIZATION_MODE_LEGACY) {
+                        calculate_fp8_scales(
+                            amax, scale, scale_inv, round_scale);
+                    } else if constexpr (kFP8QuantizationMode == FP8_QUANTIZATION_MODE_SCALAR_RN) {
+                        // Match SGLang 0.5.15.post1's scalar RN sequence.
+                        scale_inv = __fdiv_rn(amax, kFinfoAmaxE4M3);
+                        scale = __fdiv_rn(1.0f, scale_inv);
+                    } else {
+                        // Match SGLang 0.5.17's per_token_group_quant
+                        // instruction order exactly. The reciprocal forms
+                        // are mathematically equivalent, but their FP32
+                        // rounding can change both the stored scale and FP8
+                        // bytes at bin boundaries.
+                        scale_inv = __fmul_rn(
+                            amax, 1.0f / kFinfoAmaxE4M3);
+                        // SGLang builds per_token_group_quant with
+                        // --use_fast_math, so its `/` is __fdividef. This
+                        // matters for exact FP8 tie-breaking even when the
+                        // stored dequant scale is already identical.
+                        scale = __fdividef(kFinfoAmaxE4M3, amax);
+                    }
                     if (lane_id == 0 or lane_id == 16)
                         rdma_x_scales[i * kNumElemsPerRead / 128] = scale_inv;
 
                     // Cast into send buffer
                     vec_t int2_value;
-                    auto fp8x2_values = reinterpret_cast<__nv_fp8x2_storage_t*>(&int2_value);
-                    #pragma unroll
-                    for (int j = 0; j < kNumElemsPerRead; j += 2) {
-                        float2 fp32x2 = {fp32_values[j] * scale, fp32_values[j + 1] * scale};
-                        fp8x2_values[j / 2] = __nv_cvt_float2_to_fp8x2(fp32x2, __NV_SATFINITE, __NV_E4M3);
+                    if (not round_scale and kFP8QuantizationMode == FP8_QUANTIZATION_MODE_SCALAR_RN) {
+                        auto fp8_values =
+                            reinterpret_cast<c10::Float8_e4m3fn*>(&int2_value);
+                        #pragma unroll
+                        for (int j = 0; j < kNumElemsPerRead; ++j) {
+                            auto quantized = fminf(
+                                fmaxf(
+                                    __fdiv_rn(fp32_values[j], scale_inv),
+                                    -kFinfoAmaxE4M3),
+                                kFinfoAmaxE4M3);
+                            fp8_values[j] = c10::Float8_e4m3fn(quantized);
+                        }
+                    } else {
+                        auto fp8x2_values =
+                            reinterpret_cast<__nv_fp8x2_storage_t*>(&int2_value);
+                        #pragma unroll
+                        for (int j = 0; j < kNumElemsPerRead; j += 2) {
+                            float2 fp32x2 = {
+                                fp32_values[j] * scale,
+                                fp32_values[j + 1] * scale};
+                            fp8x2_values[j / 2] =
+                                __nv_cvt_float2_to_fp8x2(
+                                    fp32x2, __NV_SATFINITE, __NV_E4M3);
+                        }
                     }
                     rdma_x_vec[i] = int2_value;
                 } else {
@@ -345,6 +404,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
               int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
               int num_topk, int num_experts, int rank, int num_ranks,
               bool use_fp8, bool round_scale, bool use_ue8m0,
+              int fp8_quantization_mode,
               void* workspace, int num_device_sms,
               cudaStream_t stream, int phases) {
     constexpr int kNumMaxTopK = 11;
@@ -365,13 +425,21 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
     // FP8 checks
     if (use_ue8m0)
         EP_HOST_ASSERT(round_scale and "UE8M0 SF requires `round_scale=True`");
+    EP_HOST_ASSERT(FP8_QUANTIZATION_MODE_LEGACY <= fp8_quantization_mode and
+                   fp8_quantization_mode <= FP8_QUANTIZATION_MODE_FAST_PAIRWISE);
 
 #define DISPATCH_LAUNCH_CASE(hidden) { \
-auto dispatch_func = dispatch<false, false, hidden>; \
-if (use_fp8 and not use_ue8m0) \
-    dispatch_func = dispatch<true, false, hidden>; \
+auto dispatch_func = dispatch<false, false, FP8_QUANTIZATION_MODE_LEGACY, hidden>; \
+if (use_fp8 and not use_ue8m0) { \
+    if (fp8_quantization_mode == FP8_QUANTIZATION_MODE_SCALAR_RN) \
+        dispatch_func = dispatch<true, false, FP8_QUANTIZATION_MODE_SCALAR_RN, hidden>; \
+    else if (fp8_quantization_mode == FP8_QUANTIZATION_MODE_FAST_PAIRWISE) \
+        dispatch_func = dispatch<true, false, FP8_QUANTIZATION_MODE_FAST_PAIRWISE, hidden>; \
+    else \
+        dispatch_func = dispatch<true, false, FP8_QUANTIZATION_MODE_LEGACY, hidden>; \
+} \
 if (use_fp8 and use_ue8m0) \
-    dispatch_func = dispatch<true, true, hidden>; \
+    dispatch_func = dispatch<true, true, FP8_QUANTIZATION_MODE_LEGACY, hidden>; \
 LAUNCH_KERNEL(&cfg, dispatch_func, \
               packed_recv_x, packed_recv_x_scales, \
               packed_recv_src_info, packed_recv_layout_range, \

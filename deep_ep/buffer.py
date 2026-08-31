@@ -10,6 +10,17 @@ from deep_ep_cpp import Config, EventHandle
 from .utils import EventOverlap, check_nvlink_connections
 
 
+# SGLang 0.5.15.post1 and 0.5.17 use mathematically equivalent FP8
+# quantization formulas, but their scale operations and FP8 conversion
+# instructions round differently. Low-latency dispatch must select the
+# matching kernel sequence to keep training and rollout bitwise aligned.
+_FP8_QUANTIZATION_MODES = {
+    'legacy': 0,
+    'scalar_rn': 1,
+    'fast_pairwise': 2,
+}
+
+
 class Buffer:
     """
     The core expert-parallel (EP) communication buffers for Mixture of Experts (MoE) model, which supports:
@@ -100,15 +111,22 @@ class Buffer:
             os.environ['NVSHMEM_IB_ENABLE_IBGDA'] = '1'
             os.environ['NVSHMEM_IBGDA_NUM_RC_PER_PE'] = f'{num_qps_per_rank}'
             # Make sure QP depth is always larger than the number of on-flight WRs, so that we can skip WQ slot check
-            os.environ['NVSHMEM_QP_DEPTH'] = os.environ.get('NVSHMEM_QP_DEPTH', '1024')
+            # Keep the upstream-safe default, but allow deployments to lower
+            # the IBGDA WQ depth after validating their maximum in-flight
+            # traffic.  Hard-overwriting this value makes the QP/CQ footprint
+            # dominate colocated training memory even when the low-latency
+            # token buffer itself is small.
+            os.environ.setdefault('NVSHMEM_QP_DEPTH', '1024')
 
             # Reduce gpu memory usage
             # 6 default teams + 1 extra team
             os.environ['NVSHMEM_MAX_TEAMS'] = '7'
             # Disable NVLink SHArP
             os.environ['NVSHMEM_DISABLE_NVLS'] = '1'
-            # NOTES: NVSHMEM initialization requires at least 256 MiB
-            os.environ['NVSHMEM_CUMEM_GRANULARITY'] = f'{2 ** 29}'
+            # NVSHMEM requires at least 256 MiB.  Keep DeepEP's historical
+            # 512-MiB default, but allow a deployment to select the supported
+            # 256-MiB floor to reduce the persistent CUMEM mapping footprint.
+            os.environ.setdefault('NVSHMEM_CUMEM_GRANULARITY', f'{2 ** 29}')
 
             if not allow_mnnvl:
                 # Disable multi-node NVLink detection
@@ -532,7 +550,9 @@ class Buffer:
                              cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
                              dispatch_wait_recv_cost_stats: Optional[torch.Tensor] = None,
                              use_fp8: bool = True, round_scale: bool = False, use_ue8m0: bool = False,
-                             async_finish: bool = False, return_recv_hook: bool = False) -> \
+                             async_finish: bool = False, return_recv_hook: bool = False,
+                             align_fp8_quantization: bool = False,
+                             fp8_quantization_mode: Optional[str] = None) -> \
             Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor, Tuple, EventOverlap, Callable]:
         """
         A low-latency implementation for dispatching with IBGDA.
@@ -557,6 +577,14 @@ class Buffer:
             use_fp8: whether to enable FP8 casting, with this, the received data will be a tuple of FP8 tensor and scaling factors.
             round_scale: whether round the scaling factors into power of 2.
             use_ue8m0: whether use UE8M0 as scaling factor format (available only with `round_scale=True`).
+            align_fp8_quantization: compatibility option for SGLang 0.5.15.post1.
+                When true, it selects ``fp8_quantization_mode='scalar_rn'``.
+            fp8_quantization_mode: FP8 instruction sequence used by the
+                non-power-of-two path. ``'legacy'`` preserves DeepEP's default,
+                ``'scalar_rn'`` matches SGLang 0.5.15.post1, and
+                ``'fast_pairwise'`` matches SGLang 0.5.17. The SGLang modes are
+                separate because equivalent formulas can round to different
+                FP8 bytes when their CUDA instruction order differs.
             async_finish: the current stream will not wait for the communication kernels to be finished if set.
             return_recv_hook: return a receiving hook if set. If set, the kernel will just do the RDMA request issues,
                 but **without actually receiving the data**. You must call the received hook to make sure the data's arrival.
@@ -581,13 +609,22 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
         """
+        if fp8_quantization_mode is None:
+            fp8_quantization_mode = 'scalar_rn' if align_fp8_quantization else 'legacy'
+        elif align_fp8_quantization:
+            raise ValueError('align_fp8_quantization and fp8_quantization_mode are mutually exclusive')
+        if fp8_quantization_mode not in _FP8_QUANTIZATION_MODES:
+            choices = ', '.join(_FP8_QUANTIZATION_MODES)
+            raise ValueError(f'Unsupported fp8_quantization_mode={fp8_quantization_mode!r}; expected one of: {choices}')
+
         packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_layout_range, event, hook = \
             self.runtime.low_latency_dispatch(x, topk_idx,
                                               cumulative_local_expert_recv_stats,
                                               dispatch_wait_recv_cost_stats,
                                               num_max_dispatch_tokens_per_rank, num_experts,
                                               use_fp8, round_scale, use_ue8m0,
-                                              async_finish, return_recv_hook)
+                                              async_finish, return_recv_hook,
+                                              _FP8_QUANTIZATION_MODES[fp8_quantization_mode])
         handle = (packed_recv_src_info, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts)
         tensors_to_record = (x, topk_idx,
                              packed_recv_x, packed_recv_x_scales, packed_recv_count,
